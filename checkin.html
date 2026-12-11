@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Điểm Danh Đại Biểu Hội Nghị</title>
+  <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+  <style>
+    * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body { margin: 0; padding: 16px; background: #f3f4f6; color: #111827; }
+    .container { max-width: 480px; margin: 0 auto; }
+    h1 { font-size: 1.25rem; text-align: center; margin: 0 0 12px; color: #1e3a8a; }
+    .card { background: #fff; border-radius: 12px; padding: 14px; box-shadow: 0 2px 8px rgba(0,0,0,0.08); margin-bottom: 14px; }
+    #reader { width: 100%; border-radius: 8px; overflow: hidden; }
+    .status-box { padding: 14px; border-radius: 10px; display: none; margin-top: 12px; border-left: 6px solid; }
+    .status-success { display: block; background: #ecfdf5; border-color: #10b981; color: #065f46; }
+    .status-duplicate { display: block; background: #fffbeb; border-color: #f59e0b; color: #92400e; }
+    .status-error { display: block; background: #fef2f2; border-color: #ef4444; color: #991b1b; }
+    .status-loading { display: block; background: #eff6ff; border-color: #3b82f6; color: #1e40af; }
+    .badge { display: inline-block; font-weight: 700; font-size: 0.85rem; text-transform: uppercase; margin-bottom: 6px; }
+    .info-row { margin: 4px 0; font-size: 0.95rem; }
+    .info-label { font-weight: 600; }
+    .btn { width: 100%; padding: 12px; border: none; border-radius: 8px; font-size: 1rem; font-weight: 600; cursor: pointer; margin-top: 10px; }
+    .btn-primary { background: #1d4ed8; color: #fff; }
+    .btn-secondary { background: #e5e7eb; color: #374151; font-size: 0.85rem; padding: 8px; }
+    .config-bar { display: flex; gap: 8px; align-items: center; }
+    .config-bar input { flex: 1; padding: 8px 10px; border: 1px solid #d1d5db; border-radius: 6px; font-size: 0.9rem; }
+    .stats { text-align: center; font-size: 0.9rem; color: #4b5563; margin-top: 8px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>HỆ THỐNG CHECK-IN ĐẠI BIỂU</h1>
+
+    <!-- Nhập khóa bảo mật 1 lần trên điện thoại -->
+    <div class="card">
+      <div class="config-bar">
+        <input type="password" id="apiKeyInput" placeholder="Nhập khóa bảo mật sự kiện..." />
+        <button class="btn-secondary" style="width:auto;margin:0;" onclick="saveKey()">Lưu khóa</button>
+      </div>
+    </div>
+
+    <!-- Khung camera quét QR -->
+    <div class="card">
+      <div id="reader"></div>
+      <div class="stats">Đã quét hợp lệ trên máy này: <strong id="scanCount">0</strong> đại biểu</div>
+
+      <!-- Khung hiển thị kết quả -->
+      <div id="resultBox" class="status-box"></div>
+
+      <button id="resumeBtn" class="btn btn-primary" style="display:none;" onclick="resumeScanner()">
+        Tiếp tục quét đại biểu tiếp theo
+      </button>
+    </div>
+  </div>
+
+  <script>
+    // DÁN URL WEB APP CỦA GOOGLE APPS SCRIPT VÀO ĐÂY:
+    const WEB_APP_URL = "https://script.google.com/macros/s/AKfycbweaVbfYhJnt7s_3ucq2DMhH457e11R5YfQiLMC2p1E0ruWenXXgsiHaSTrbvYQ8vExCg/exec";
+
+    let html5QrCode;
+    let isProcessing = false;
+    let sessionCount = 0;
+
+    // Tải khóa bảo mật đã lưu trên điện thoại
+    const apiKeyInput = document.getElementById("apiKeyInput");
+    apiKeyInput.value = localStorage.getItem("event_api_key") || "";
+
+    function saveKey() {
+      localStorage.setItem("event_api_key", apiKeyInput.value.trim());
+      alert("Đã lưu khóa bảo mật trên thiết bị này!");
+    }
+
+    // Tạo âm thanh thông báo bằng Web Audio API (không cần file mp3)
+    function playBeep(type) {
+      try {
+        const ctx = new (window.AudioContext || window.webkitAudioContext)();
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+
+        if (type === "success") {
+          osc.frequency.value = 880; // Âm cao báo thành công
+          osc.type = "sine";
+          gain.gain.setValueAtTime(0.2, ctx.currentTime);
+          osc.start();
+          osc.stop(ctx.currentTime + 0.18);
+        } else {
+          osc.frequency.value = 220; // Âm trầm báo trùng hoặc lỗi
+          osc.type = "sawtooth";
+          gain.gain.setValueAtTime(0.25, ctx.currentTime);
+          osc.start();
+          osc.stop(ctx.currentTime + 0.45);
+        }
+      } catch (e) {}
+    }
+
+    function showResult(type, title, htmlContent) {
+      const box = document.getElementById("resultBox");
+      box.className = "status-box status-" + type;
+      box.innerHTML = `<div class="badge">${title}</div>${htmlContent}`;
+    }
+
+    async function onScanSuccess(decodedText) {
+      if (isProcessing) return;
+      isProcessing = true;
+
+      // Tạm dừng camera ngay khi bắt được mã để tránh gửi lặp
+      try { await html5QrCode.pause(true); } catch (e) {}
+
+      const apiKey = apiKeyInput.value.trim();
+      if (!apiKey) {
+        playBeep("error");
+        showResult("error", "Thiếu khóa bảo mật", "Vui lòng nhập khóa bảo mật sự kiện ở ô phía trên trước khi quét.");
+        document.getElementById("resumeBtn").style.display = "block";
+        return;
+      }
+
+      showResult("loading", "Đang kiểm tra...", `Đang xác thực mã: <strong>${escapeHtml(decodedText)}</strong>`);
+
+      try {
+        const response = await fetch(WEB_APP_URL, {
+          method: "POST",
+          headers: { "Content-Type": "text/plain;charset=utf-8" },
+          body: JSON.stringify({
+            apiKey: apiKey,
+            maQR: decodedText.trim()
+          })
+        });
+
+        const res = await response.json();
+
+        if (res.status === "success") {
+          playBeep("success");
+          sessionCount++;
+          document.getElementById("scanCount").textContent = sessionCount;
+          showResult("success", "✓ CHECK-IN THÀNH CÔNG", renderDelegateInfo(res.data, `Thời gian: ${res.checkInTime}`));
+        } else if (res.status === "duplicate") {
+          playBeep("error");
+          showResult("duplicate", "⚠ CẢNH BÁO QUÉT TRÙNG",
+            `<div class="info-row"><strong>${escapeHtml(res.message)}</strong></div>` +
+            renderDelegateInfo(res.data, "")
+          );
+        } else {
+          playBeep("error");
+          showResult("error", "✕ KHÔNG HỢP LỆ", `<div class="info-row">${escapeHtml(res.message)}</div>`);
+        }
+      } catch (err) {
+        playBeep("error");
+        showResult("error", "Lỗi kết nối mạng", "Không gửi được dữ liệu lên Google Sheets. Kiểm tra Wi-Fi/4G và thử lại.");
+      }
+
+      document.getElementById("resumeBtn").style.display = "block";
+    }
+
+    function renderDelegateInfo(d, extraNote) {
+      if (!d) return "";
+      return `
+        <div class="info-row"><span class="info-label">Họ tên:</span> ${escapeHtml(d.hoTen)}</div>
+        <div class="info-row"><span class="info-label">Chức vụ:</span> ${escapeHtml(d.chucVu)}</div>
+        <div class="info-row"><span class="info-label">Chi nhánh:</span> ${escapeHtml(d.chiNhanh)}</div>
+        <div class="info-row"><span class="info-label">Địa bàn:</span> ${escapeHtml(d.diaBan)}</div>
+        ${extraNote ? `<div class="info-row" style="margin-top:6px;font-size:0.85rem;">${escapeHtml(extraNote)}</div>` : ""}
+      `;
+    }
+
+    function escapeHtml(str) {
+      return String(str || "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    async function resumeScanner() {
+      document.getElementById("resumeBtn").style.display = "none";
+      document.getElementById("resultBox").className = "status-box";
+      isProcessing = false;
+      try { await html5QrCode.resume(); } catch (e) {}
+    }
+
+    window.addEventListener("DOMContentLoaded", () => {
+      html5QrCode = new Html5Qrcode("reader");
+      html5QrCode.start(
+        { facingMode: "environment" },
+        { fps: 10, qrbox: { width: 240, height: 240 } },
+        onScanSuccess
+      ).catch(err => {
+        showResult("error", "Không mở được Camera", "Trình duyệt cần chạy trên HTTPS và được cấp quyền Camera.");
+      });
+    });
+  </script>
+</body>
+</html>
