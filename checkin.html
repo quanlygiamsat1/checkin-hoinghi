@@ -20,19 +20,19 @@
     .badge { display: inline-block; font-weight: 700; font-size: 0.85rem; text-transform: uppercase; margin-bottom: 6px; }
     .info-row { margin: 4px 0; font-size: 0.95rem; }
     .info-label { font-weight: 600; }
-    .btn { width: 100%; padding: 12px; border: none; border-radius: 8px; font-size: 1rem; font-weight: 600; cursor: pointer; margin-top: 10px; }
-    .btn-primary { background: #1d4ed8; color: #fff; }
+    .btn { width: 100%; padding: 11px; border: none; border-radius: 8px; font-size: 0.95rem; font-weight: 600; cursor: pointer; margin-top: 10px; }
     .btn-secondary { background: #e5e7eb; color: #374151; font-size: 0.85rem; padding: 8px; }
+    .btn-pause { background: #f3f4f6; color: #1f2937; border: 1px solid #d1d5db; }
     .config-bar { display: flex; gap: 8px; align-items: center; }
     .config-bar input { flex: 1; padding: 8px 10px; border: 1px solid #d1d5db; border-radius: 6px; font-size: 0.9rem; }
     .stats { text-align: center; font-size: 0.9rem; color: #4b5563; margin-top: 8px; }
+    .auto-note { font-size: 0.82rem; opacity: 0.85; margin-top: 8px; font-style: italic; }
   </style>
 </head>
 <body>
   <div class="container">
     <h1>HỆ THỐNG CHECK-IN ĐẠI BIỂU</h1>
 
-    <!-- Nhập khóa bảo mật 1 lần trên điện thoại -->
     <div class="card">
       <div class="config-bar">
         <input type="password" id="apiKeyInput" placeholder="Nhập khóa bảo mật sự kiện..." />
@@ -40,16 +40,14 @@
       </div>
     </div>
 
-    <!-- Khung camera quét QR -->
     <div class="card">
       <div id="reader"></div>
       <div class="stats">Đã quét hợp lệ trên máy này: <strong id="scanCount">0</strong> đại biểu</div>
 
-      <!-- Khung hiển thị kết quả -->
       <div id="resultBox" class="status-box"></div>
 
-      <button id="resumeBtn" class="btn btn-primary" style="display:none;" onclick="resumeScanner()">
-        Tiếp tục quét đại biểu tiếp theo
+      <button id="toggleHoldBtn" class="btn btn-pause" onclick="toggleHold()">
+        Tạm giữ màn hình kết quả
       </button>
     </div>
   </div>
@@ -58,11 +56,19 @@
     // DÁN URL WEB APP CỦA GOOGLE APPS SCRIPT VÀO ĐÂY:
     const WEB_APP_URL = "https://script.google.com/macros/s/AKfycbweaVbfYhJnt7s_3ucq2DMhH457e11R5YfQiLMC2p1E0ruWenXXgsiHaSTrbvYQ8vExCg/exec";
 
+    // Thời gian tự động quét tiếp (tính bằng mili-giây)
+    const DELAY_SUCCESS_MS = 2500; // 2.5 giây khi check-in thành công
+    const DELAY_ALERT_MS = 4000;   // 4 giây khi báo trùng hoặc lỗi
+    const COOLDOWN_SAME_QR_MS = 5000; // Chống quét lại cùng 1 mã trong 5 giây
+
     let html5QrCode;
     let isProcessing = false;
+    let isHeld = false;
+    let autoResumeTimer = null;
+    let lastScannedCode = "";
+    let lastScannedAt = 0;
     let sessionCount = 0;
 
-    // Tải khóa bảo mật đã lưu trên điện thoại
     const apiKeyInput = document.getElementById("apiKeyInput");
     apiKeyInput.value = localStorage.getItem("event_api_key") || "";
 
@@ -71,7 +77,6 @@
       alert("Đã lưu khóa bảo mật trên thiết bị này!");
     }
 
-    // Tạo âm thanh thông báo bằng Web Audio API (không cần file mp3)
     function playBeep(type) {
       try {
         const ctx = new (window.AudioContext || window.webkitAudioContext)();
@@ -81,13 +86,13 @@
         gain.connect(ctx.destination);
 
         if (type === "success") {
-          osc.frequency.value = 880; // Âm cao báo thành công
+          osc.frequency.value = 880;
           osc.type = "sine";
           gain.gain.setValueAtTime(0.2, ctx.currentTime);
           osc.start();
           osc.stop(ctx.currentTime + 0.18);
         } else {
-          osc.frequency.value = 220; // Âm trầm báo trùng hoặc lỗi
+          osc.frequency.value = 220;
           osc.type = "sawtooth";
           gain.gain.setValueAtTime(0.25, ctx.currentTime);
           osc.start();
@@ -96,35 +101,71 @@
       } catch (e) {}
     }
 
-    function showResult(type, title, htmlContent) {
+    function showResult(type, title, htmlContent, autoDelayMs = 0) {
+      clearTimeout(autoResumeTimer);
       const box = document.getElementById("resultBox");
+      const autoText = autoDelayMs > 0 && !isHeld
+        ? `<div class="auto-note">Tự động sẵn sàng quét tiếp sau ${(autoDelayMs / 1000).toFixed(1)}s...</div>`
+        : "";
       box.className = "status-box status-" + type;
-      box.innerHTML = `<div class="badge">${title}</div>${htmlContent}`;
+      box.innerHTML = `<div class="badge">${title}</div>${htmlContent}${autoText}`;
+
+      if (autoDelayMs > 0) {
+        autoResumeTimer = setTimeout(() => {
+          if (!isHeld) {
+            resumeScanner();
+          }
+        }, autoDelayMs);
+      }
+    }
+
+    function toggleHold() {
+      isHeld = !isHeld;
+      const btn = document.getElementById("toggleHoldBtn");
+      if (isHeld) {
+        clearTimeout(autoResumeTimer);
+        btn.textContent = "Bỏ giữ & quét đại biểu tiếp theo";
+      } else {
+        btn.textContent = "Tạm giữ màn hình kết quả";
+        resumeScanner();
+      }
     }
 
     async function onScanSuccess(decodedText) {
-      if (isProcessing) return;
-      isProcessing = true;
+      const code = decodedText.trim();
+      const nowMs = Date.now();
 
-      // Tạm dừng camera ngay khi bắt được mã để tránh gửi lặp
+      if (isProcessing) return;
+      if (code === lastScannedCode && (nowMs - lastScannedAt) < COOLDOWN_SAME_QR_MS) {
+        return;
+      }
+
+      isProcessing = true;
+      lastScannedCode = code;
+      lastScannedAt = nowMs;
+
       try { await html5QrCode.pause(true); } catch (e) {}
 
       const apiKey = apiKeyInput.value.trim();
       if (!apiKey) {
         playBeep("error");
-        showResult("error", "Thiếu khóa bảo mật", "Vui lòng nhập khóa bảo mật sự kiện ở ô phía trên trước khi quét.");
-        document.getElementById("resumeBtn").style.display = "block";
+        showResult(
+          "error",
+          "Thiếu khóa bảo mật",
+          "Vui lòng nhập khóa bảo mật sự kiện ở ô phía trên trước khi quét.",
+          DELAY_ALERT_MS
+        );
         return;
       }
 
-      showResult("loading", "Đang kiểm tra...", `Đang xác thực mã: <strong>${escapeHtml(decodedText)}</strong>`);
+      showResult("loading", "Đang kiểm tra...", `Đang xác thực mã: <strong>${escapeHtml(code)}</strong>`);
 
       try {
         const response = await fetch(WEB_APP_URL, {
           method: "POST",
           body: JSON.stringify({
             apiKey: apiKey,
-            maQR: decodedText.trim()
+            maQR: code
           })
         });
 
@@ -134,23 +175,39 @@
           playBeep("success");
           sessionCount++;
           document.getElementById("scanCount").textContent = sessionCount;
-          showResult("success", "✓ CHECK-IN THÀNH CÔNG", renderDelegateInfo(res.data, `Thời gian: ${res.checkInTime}`));
+          showResult(
+            "success",
+            "✓ CHECK-IN THÀNH CÔNG",
+            renderDelegateInfo(res.data, `Thời gian: ${res.checkInTime}`),
+            DELAY_SUCCESS_MS
+          );
         } else if (res.status === "duplicate") {
           playBeep("error");
-          showResult("duplicate", "⚠ CẢNH BÁO QUÉT TRÙNG",
+          showResult(
+            "duplicate",
+            "⚠ CẢNH BÁO QUÉT TRÙNG",
             `<div class="info-row"><strong>${escapeHtml(res.message)}</strong></div>` +
-            renderDelegateInfo(res.data, "")
+              renderDelegateInfo(res.data, ""),
+            DELAY_ALERT_MS
           );
         } else {
           playBeep("error");
-          showResult("error", "✕ KHÔNG HỢP LỆ", `<div class="info-row">${escapeHtml(res.message)}</div>`);
+          showResult(
+            "error",
+            "✕ KHÔNG HỢP LỆ",
+            `<div class="info-row">${escapeHtml(res.message)}</div>`,
+            DELAY_ALERT_MS
+          );
         }
       } catch (err) {
         playBeep("error");
-        showResult("error", "Lỗi kết nối mạng", "Không gửi được dữ liệu lên Google Sheets. Kiểm tra Wi-Fi/4G và thử lại.");
+        showResult(
+          "error",
+          "Lỗi kết nối mạng",
+          "Không gửi được dữ liệu lên Google Sheets. Kiểm tra Wi-Fi/4G và thử lại.",
+          DELAY_ALERT_MS
+        );
       }
-
-      document.getElementById("resumeBtn").style.display = "block";
     }
 
     function renderDelegateInfo(d, extraNote) {
@@ -173,8 +230,11 @@
     }
 
     async function resumeScanner() {
-      document.getElementById("resumeBtn").style.display = "none";
+      clearTimeout(autoResumeTimer);
+      isHeld = false;
+      document.getElementById("toggleHoldBtn").textContent = "Tạm giữ màn hình kết quả";
       document.getElementById("resultBox").className = "status-box";
+      document.getElementById("resultBox").innerHTML = "";
       isProcessing = false;
       try { await html5QrCode.resume(); } catch (e) {}
     }
